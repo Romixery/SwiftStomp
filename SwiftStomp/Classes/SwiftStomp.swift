@@ -85,12 +85,22 @@ public class SwiftStomp: NSObject {
         self.stompConnectionHeaders = headers
         self.httpConnectionHeaders = httpConnectionHeaders
         super.init()
-        self.urlSession = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        // URLSession menahan delegate-nya dengan kuat sampai session di-invalidate.
+        // Perantara weak mencegah retain cycle SwiftStomp <-> URLSession, sehingga instance
+        // benar-benar dilepas saat tidak dipakai lagi.
+        self.urlSession = URLSession(configuration: .default, delegate: WeakSessionDelegate(self), delegateQueue: nil)
         self.initReachability()
     }
 
     deinit {
-        disconnect(force: true)
+        // Jangan memanggil disconnect()/handleDisconnect() di sini: keduanya membuat closure
+        // [weak self], dan membentuk weak reference ke objek yang sedang di-dealloc membuat crash.
+        // Cukup bereskan resource tanpa callback ke delegate.
+        pingTimer?.invalidate()
+        reconnectScheduler?.invalidate()
+        reachability?.stopNotifier()
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        urlSession?.invalidateAndCancel()
     }
 
     private func initReachability(){
@@ -570,12 +580,16 @@ fileprivate extension SwiftStomp{
 extension SwiftStomp {
     private func listen() {
         self.stompLog(type: .info, message: "Listening.")
-        webSocketTask?.receive { [weak self] result in
+        guard let task = webSocketTask else { return }
+        task.receive { [weak self] result in
+            // Hasil dari task lama (sudah diganti atau dibatalkan) diabaikan, supaya tidak
+            // memicu error palsu atau membuat loop receive ganda pada task yang baru.
+            guard let self, task === self.webSocketTask else { return }
             switch result {
             case .failure(let error):
-                self?.stompLog(type: .socketError, message: "Socket listen: Error: \(error)")
+                self.stompLog(type: .socketError, message: "Socket listen: Error: \(error)")
                 
-                self?.callbacksThread.async { [weak self] in
+                self.callbacksThread.async { [weak self] in
                     guard let self else { return }
                     self.delegate?.onError(swiftStomp: self, briefDescription: "Stomp Error", fullDescription: error.localizedDescription, receiptId: nil, type: .fromStomp)
                 }
@@ -583,18 +597,18 @@ extension SwiftStomp {
             case .success(let message):
                 switch message {
                 case .string(let text):
-                    self?.stompLog(type: .info, message: "Socket: Received text")
-                    self?.processReceivedSocketText(text: text)
+                    self.stompLog(type: .info, message: "Socket: Received text")
+                    self.processReceivedSocketText(text: text)
                     
                 case .data(let data):
-                    self?.stompLog(type: .info, message: "Socket: Received data: \(data.count)")
+                    self.stompLog(type: .info, message: "Socket: Received data: \(data.count)")
                     
                 default:
                     break
                 }
                 
                 // Keep listening
-                self?.listen()
+                self.listen()
             }
         }
     }
@@ -603,6 +617,7 @@ extension SwiftStomp {
 extension SwiftStomp: URLSessionWebSocketDelegate {
 
     public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        guard webSocketTask === self.webSocketTask else { return }
         let p = `protocol` ?? ""
 
         self.status = .socketConnected
@@ -620,6 +635,8 @@ extension SwiftStomp: URLSessionWebSocketDelegate {
     }
 
     public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        // Penutupan task lama tidak boleh memutus task yang sedang aktif.
+        guard webSocketTask === self.webSocketTask else { return }
         var r = ""
         if let d = reason {
             r = String(data: d, encoding: .utf8) ?? ""
@@ -631,7 +648,9 @@ extension SwiftStomp: URLSessionWebSocketDelegate {
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error else {
+        // Task lama yang selesai (misalnya karena dibatalkan saat disconnect/reconnect) tidak boleh
+        // memanggil handleDisconnect(), karena itu membatalkan task yang sedang aktif.
+        guard let error, task === self.webSocketTask else {
             return
         }
         
@@ -679,4 +698,26 @@ public protocol SwiftStompDelegate: AnyObject{
     func onReceipt(swiftStomp : SwiftStomp, receiptId : String)
 
     func onError(swiftStomp : SwiftStomp, briefDescription : String, fullDescription : String?, receiptId : String?, type : StompErrorType)
+}
+
+// MARK: - Weak URLSession delegate
+/// Meneruskan callback URLSession ke SwiftStomp tanpa menahannya dengan kuat.
+private final class WeakSessionDelegate: NSObject, URLSessionWebSocketDelegate {
+    weak var owner: SwiftStomp?
+
+    init(_ owner: SwiftStomp) {
+        self.owner = owner
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        owner?.urlSession(session, webSocketTask: webSocketTask, didOpenWithProtocol: `protocol`)
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        owner?.urlSession(session, webSocketTask: webSocketTask, didCloseWith: closeCode, reason: reason)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        owner?.urlSession(session, task: task, didCompleteWithError: error)
+    }
 }

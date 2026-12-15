@@ -21,6 +21,11 @@ let package = Package(
                 .product(name: "Reachability", package: "Reachability.swift"),
             ],
             path: "SwiftStomp"
+        ),
+        .testTarget(
+            name: "SwiftStompTests",
+            dependencies: ["SwiftStomp"],
+            path: "Tests/SwiftStompTests"
         )
     ]
 )
