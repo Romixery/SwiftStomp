@@ -85,17 +85,16 @@ public class SwiftStomp: NSObject {
         self.stompConnectionHeaders = headers
         self.httpConnectionHeaders = httpConnectionHeaders
         super.init()
-        // URLSession menahan delegate-nya dengan kuat sampai session di-invalidate.
-        // Perantara weak mencegah retain cycle SwiftStomp <-> URLSession, sehingga instance
-        // benar-benar dilepas saat tidak dipakai lagi.
+        // URLSession retains its delegate strongly until the session is invalidated.
+        // A weak proxy breaks the SwiftStomp <-> URLSession cycle so the instance can be freed.
         self.urlSession = URLSession(configuration: .default, delegate: WeakSessionDelegate(self), delegateQueue: nil)
         self.initReachability()
     }
 
     deinit {
-        // Jangan memanggil disconnect()/handleDisconnect() di sini: keduanya membuat closure
-        // [weak self], dan membentuk weak reference ke objek yang sedang di-dealloc membuat crash.
-        // Cukup bereskan resource tanpa callback ke delegate.
+        // Do not call disconnect()/handleDisconnect() here: they create [weak self] closures, and
+        // forming a weak reference to an object that is being deallocated crashes.
+        // Only release resources, without delegate callbacks.
         pingTimer?.invalidate()
         reconnectScheduler?.invalidate()
         reachability?.stopNotifier()
@@ -581,10 +580,11 @@ extension SwiftStomp {
     private func listen() {
         self.stompLog(type: .info, message: "Listening.")
         guard let task = webSocketTask else { return }
-        task.receive { [weak self] result in
-            // Hasil dari task lama (sudah diganti atau dibatalkan) diabaikan, supaya tidak
-            // memicu error palsu atau membuat loop receive ganda pada task yang baru.
-            guard let self, task === self.webSocketTask else { return }
+        task.receive { [weak self, weak task] result in
+            // Ignore results from an old (replaced or cancelled) task, so it cannot report a false
+            // error or start a second receive loop on the new task.
+            // The task is captured weakly so a pending handler does not retain its own task.
+            guard let self, let task, task === self.webSocketTask else { return }
             switch result {
             case .failure(let error):
                 self.stompLog(type: .socketError, message: "Socket listen: Error: \(error)")
@@ -635,7 +635,7 @@ extension SwiftStomp: URLSessionWebSocketDelegate {
     }
 
     public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-        // Penutupan task lama tidak boleh memutus task yang sedang aktif.
+        // An old task closing must not tear down the active task.
         guard webSocketTask === self.webSocketTask else { return }
         var r = ""
         if let d = reason {
@@ -648,8 +648,8 @@ extension SwiftStomp: URLSessionWebSocketDelegate {
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        // Task lama yang selesai (misalnya karena dibatalkan saat disconnect/reconnect) tidak boleh
-        // memanggil handleDisconnect(), karena itu membatalkan task yang sedang aktif.
+        // An old task finishing (e.g. cancelled during disconnect/reconnect) must not call
+        // handleDisconnect(), which would cancel the active task.
         guard let error, task === self.webSocketTask else {
             return
         }
@@ -701,7 +701,7 @@ public protocol SwiftStompDelegate: AnyObject{
 }
 
 // MARK: - Weak URLSession delegate
-/// Meneruskan callback URLSession ke SwiftStomp tanpa menahannya dengan kuat.
+/// Forwards URLSession callbacks to SwiftStomp without retaining it.
 private final class WeakSessionDelegate: NSObject, URLSessionWebSocketDelegate {
     weak var owner: SwiftStomp?
 
